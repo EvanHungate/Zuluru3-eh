@@ -101,6 +101,7 @@ class LeagueTypeRatingsLadder extends LeagueType {
 		}
 
 		$this->startSchedule($division, $division->_options->start_date);
+		$this->initializeStartTimeTracking($division);
 
 		switch($division->_options->type) {
 			case 'single':
@@ -352,5 +353,241 @@ class LeagueTypeRatingsLadder extends LeagueType {
 		}
 
 		return $recent_opponents;
+	}
+
+	/**
+	 * Initialize tracking of each team's average start time
+	 * to help balance start times across the season.
+	 */
+	protected function initializeStartTimeTracking(Division $division) {
+		$division->team_start_times = [];  // team_id => [sum of start times in seconds, count]
+		$division_total_seconds = 0;
+		$division_total_games = 0;
+
+		foreach ($division->games as $game) {
+			if (in_array($game->status, ['cancelled', 'rescheduled'])) {
+				continue;
+			}
+
+			// Skip games without assigned slots
+			if (empty($game->game_slot)) {
+				continue;
+			}
+
+			// Convert start time to seconds since midnight for calculation
+			$start_seconds = $this->timeToSeconds($game->game_slot->game_start);
+			$division_total_seconds += $start_seconds;
+			$division_total_games++;
+
+			// Track for home team
+			if (!empty($game->home_team_id)) {
+				if (!array_key_exists($game->home_team_id, $division->team_start_times)) {
+					$division->team_start_times[$game->home_team_id] = ['sum' => 0, 'count' => 0];
+				}
+				$division->team_start_times[$game->home_team_id]['sum'] += $start_seconds;
+				$division->team_start_times[$game->home_team_id]['count']++;
+			}
+
+			// Track for away team
+			if (!empty($game->away_team_id)) {
+				if (!array_key_exists($game->away_team_id, $division->team_start_times)) {
+					$division->team_start_times[$game->away_team_id] = ['sum' => 0, 'count' => 0];
+				}
+				$division->team_start_times[$game->away_team_id]['sum'] += $start_seconds;
+				$division->team_start_times[$game->away_team_id]['count']++;
+			}
+		}
+
+		// Calculate division average (or use a sensible default if no games yet)
+		$division->avg_start_time = $division_total_games > 0
+			? $division_total_seconds / $division_total_games
+			: 68400; // Default to 7:00 PM (19:00) = 19 * 3600 seconds
+	}
+
+	/**
+	 * Convert a time to seconds since midnight
+	 */
+	private function timeToSeconds($time) {
+		$hour = (int)$time->format('H');
+		$minute = (int)$time->format('i');
+		$second = (int)$time->format('s');
+		return ($hour * 3600) + ($minute * 60) + $second;
+	}
+
+	/**
+	 * Override slot selection to consider start time balance.
+	 * After filtering by field/facility/region preferences, sort slots
+	 * by how well they balance the teams' early/late game distribution.
+	 */
+	protected function selectWeightedGameslot(Division $division, $date, $game, $remaining) {
+		// Get candidate slots using parent's logic (field/facility/region preferences)
+		$slots = $this->getCandidateSlots($division, $date, $game, $remaining);
+
+		if (empty($slots)) {
+			return parent::selectRandomGameslot($division, $this->getMatchDates($division, $date), $remaining);
+		}
+
+		// Sort slots by start time balance benefit (light priority - as tiebreaker)
+		usort($slots, function($a, $b) use ($division, $game) {
+			return $this->compareSlotsByStartTimeBalance($division, $game, $b, $a);
+		});
+
+		// Select the best slot (first after sorting)
+		$slot = reset($slots);
+		$this->removeGameslot($division, $slot);
+		return $slot;
+	}
+
+	/**
+	 * Get candidate slots using the same logic as parent's selectWeightedGameslot
+	 */
+	private function getCandidateSlots(Division $division, $date, $game, $remaining) {
+		$slots = [];
+
+		if (!empty($game->home_team_id)) {
+			$home = $division->teams[$game->home_team_id];
+		}
+		if (!empty($game->away_team_id)) {
+			$away = $division->teams[$game->away_team_id];
+		}
+
+		$match_dates = $this->getMatchDates($division, $date);
+
+		if (Configure::read('feature.home_field')) {
+			// Try to adhere to the home team's home field
+			if (isset($home) && $home->home_field_id) {
+				$slots = $this->matchingSlots($division, ['field_id' => $home->home_field_id], $match_dates, $remaining);
+			}
+
+			// If not available, try the away team's home field
+			if (empty($slots) && isset($away) && $away->home_field_id) {
+				$slots = $this->matchingSlots($division, ['field_id' => $away->home_field_id], $match_dates, $remaining);
+			}
+		}
+
+		// Maybe try facility preferences
+		if (empty($slots) && Configure::read('feature.facility_preference')) {
+			if (isset($home) && !empty($home->facilities)) {
+				foreach ($home->facilities as $facility) {
+					$slots = $this->matchingSlots($division, ['field.facility_id' => $facility->id], $match_dates, $remaining);
+					if (!empty($slots)) {
+						break;
+					}
+				}
+			}
+
+			if (empty($slots) && isset($away) && !empty($away->facilities)) {
+				foreach ($away->facilities as $facility) {
+					$slots = $this->matchingSlots($division, ['field.facility_id' => $facility->id], $match_dates, $remaining);
+					if (!empty($slots)) {
+						break;
+					}
+				}
+			}
+		}
+
+		// Maybe try region preferences
+		if (empty($slots) && Configure::read('feature.region_preference')) {
+			if (isset($home) && $home->region_preference_id) {
+				$slots = $this->matchingSlots($division, ['field.facility.region_id' => $home->region_preference_id], $match_dates, $remaining);
+			}
+
+			if (empty($slots) && isset($away) && $away->region_preference_id) {
+				$slots = $this->matchingSlots($division, ['field.facility.region_id' => $away->region_preference_id], $match_dates, $remaining);
+			}
+		}
+
+		// If still nothing can be found, get any available slots
+		if (empty($slots)) {
+			$slots = $this->getAllAvailableSlots($division, $match_dates, $remaining);
+		}
+
+		return $slots;
+	}
+
+	/**
+	 * Helper to get match dates (same logic as parent)
+	 */
+	private function getMatchDates(Division $division, $date) {
+		$days = collection($division->days)->extract('id')->toArray();
+		return \App\Model\Table\GamesTable::matchDates($date, $days);
+	}
+
+	/**
+	 * Get all available slots for the given dates
+	 */
+	private function getAllAvailableSlots(Division $division, $dates, $remaining) {
+		$matches = [];
+		foreach ($dates as $date) {
+			$matches = array_merge($matches, collection($division->game_slots)->match(['game_date' => $date])->toArray());
+			if (count($matches) >= $remaining) {
+				break;
+			}
+		}
+		return $matches;
+	}
+
+	/**
+	 * Compare two slots based on how well they balance start times for the teams in this game.
+	 * Returns positive if $a is better than $b, negative if $b is better, 0 if equal.
+	 */
+	private function compareSlotsByStartTimeBalance(Division $division, $game, $a, $b) {
+		// Calculate how much each slot would improve balance for both teams
+		$a_score = $this->calculateSlotBalanceScore($division, $game, $a);
+		$b_score = $this->calculateSlotBalanceScore($division, $game, $b);
+
+		return $a_score <=> $b_score;
+	}
+
+	/**
+	 * Calculate a score representing how much this slot would improve
+	 * the start time balance for the teams in this game.
+	 * Higher score = better balance (brings teams closer to division average).
+	 */
+	private function calculateSlotBalanceScore(Division $division, $game, $slot) {
+		$slot_time = $this->timeToSeconds($slot->game_start);
+		$score = 0;
+
+		// Check home team
+		if (!empty($game->home_team_id)) {
+			$score += $this->calculateTeamBalanceImprovement($division, $game->home_team_id, $slot_time);
+		}
+
+		// Check away team
+		if (!empty($game->away_team_id)) {
+			$score += $this->calculateTeamBalanceImprovement($division, $game->away_team_id, $slot_time);
+		}
+
+		return $score;
+	}
+
+	/**
+	 * Calculate how much giving this team a game at this slot time would improve their balance.
+	 * Positive score = improves balance (brings closer to division average)
+	 * Negative score = worsens balance (moves further from division average)
+	 */
+	private function calculateTeamBalanceImprovement($division, $team_id, $slot_time_seconds) {
+		// Get team's historical data
+		if (!array_key_exists($team_id, $division->team_start_times)) {
+			// Team has no games yet - any slot is neutral
+			return 0;
+		}
+
+		$team_data = $division->team_start_times[$team_id];
+		$team_avg = $team_data['sum'] / $team_data['count'];
+		$division_avg = $division->avg_start_time;
+
+		// Calculate current deviation from division average
+		$current_deviation = abs($team_avg - $division_avg);
+
+		// Calculate what the team's new average would be if they got this slot
+		$new_sum = $team_data['sum'] + $slot_time_seconds;
+		$new_count = $team_data['count'] + 1;
+		$new_avg = $new_sum / $new_count;
+		$new_deviation = abs($new_avg - $division_avg);
+
+		// Score is the reduction in deviation (positive = improvement)
+		// We scale by 1000 to avoid floating point comparison issues
+		return ($current_deviation - $new_deviation) * 1000;
 	}
 }
