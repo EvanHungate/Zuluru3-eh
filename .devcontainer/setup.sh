@@ -1,11 +1,13 @@
 #!/bin/bash
 set -e
 
-echo "==> Installing Composer dependencies..."
-composer install
+echo "==> Installing MySQL..."
+sudo apt-get update -q
+sudo apt-get install -y -q default-mysql-server default-mysql-client
+sudo service mysql start
 
-echo "==> Setting up MySQL database..."
-mysql -u root -e "
+echo "==> Setting up databases..."
+sudo mysql -u root -e "
   CREATE DATABASE IF NOT EXISTS zuluru CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
   CREATE DATABASE IF NOT EXISTS zuluru_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
   CREATE USER IF NOT EXISTS 'zuluru'@'localhost' IDENTIFIED BY 'zuluru';
@@ -14,13 +16,16 @@ mysql -u root -e "
   FLUSH PRIVILEGES;
 "
 
-echo "==> Copying app_local config if not present..."
+echo "==> Installing Composer dependencies..."
+composer install
+
+echo "==> Copying app config..."
 if [ ! -f config/app_local.php ]; then
-  cp config/app_local.example.php config/app_local.php
+  cp config/app_local.default.php config/app_local.php
 fi
 
 echo "==> Running migrations..."
-bin/cake migrations migrate || echo "Migrations failed — check config/app_local.php database settings"
+bin/cake migrations migrate || echo "Migrations failed — check DB config"
 
 echo ""
-echo "✅ Done! Start the dev server with: bin/cake server"
+echo "✅ Done! Run: bin/cake server"

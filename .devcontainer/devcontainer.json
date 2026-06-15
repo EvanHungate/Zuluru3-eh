@@ -6,9 +6,6 @@
     "ghcr.io/devcontainers/features/php:1": {
       "version": "8.1",
       "extensions": "intl,mbstring,xml,zip,pdo,pdo_mysql,gd,bcmath,curl"
-    },
-    "ghcr.io/devcontainers/features/mysql:1": {
-      "version": "8.0"
     }
   },
 
